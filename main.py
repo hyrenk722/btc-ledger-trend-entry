@@ -4,7 +4,10 @@ Reads one JSON candle per line on stdin and answers each line with exactly
 one JSON decision on stdout. Per asset it tracks the trailing return over
 the last 96 intervals (24 hours of 15-minute candles): enter with 50% of
 holdings while flat and the trailing return is positive, exit fully when
-held and the trailing return falls below -0.5%.
+held and the trailing return falls below -0.5% or the close drops more
+than 5% under the entry price. New entries stop once the replay has seen
+more than 272 distinct candle times, so no fresh position is opened in
+the last stretch of the window where it could not be managed out.
 
 Standard library only. Deterministic: no randomness, no clock, no network,
 no file access.
@@ -17,6 +20,8 @@ STEP_MS = 900000
 LOOKBACK = 96
 MIN_HISTORY = LOOKBACK + 1
 EXIT_BAND = -0.005
+STOP_FRACTION = 0.95
+MAX_ENTRY_TIMES = 272
 BUY_PCT = 50
 SELL_PCT = 100
 
@@ -56,7 +61,7 @@ class AssetState:
         self.pending_t = None
 
 
-def decide(state, t, open_price, close_price):
+def decide(state, t, open_price, close_price, distinct_times):
     """Return the decision for one parsed candle of one asset."""
     state.settle_pending(t, open_price)
     state.closes.append(close_price)
@@ -68,13 +73,17 @@ def decide(state, t, open_price, close_price):
     trailing = close_price / past_close - 1.0
 
     if not state.held:
-        if trailing > 0:
+        if trailing > 0 and distinct_times <= MAX_ENTRY_TIMES:
             state.pending_side = "buy"
             state.pending_t = t
             return {"action": "buy", "pct": BUY_PCT}
         return HOLD
 
-    if trailing < EXIT_BAND:
+    stopped = (
+        state.entry_price is not None
+        and close_price < state.entry_price * STOP_FRACTION
+    )
+    if trailing < EXIT_BAND or stopped:
         state.pending_side = "sell"
         state.pending_t = t
         return {"action": "sell", "pct": SELL_PCT}
@@ -98,6 +107,7 @@ def parse_candle(line):
 
 def main():
     states = {}
+    seen_times = set()
     out = sys.stdout
     for line in sys.stdin:
         parsed = parse_candle(line)
@@ -105,11 +115,12 @@ def main():
             decision = HOLD
         else:
             asset, t, open_price, close_price = parsed
+            seen_times.add(t)
             state = states.get(asset)
             if state is None:
                 state = AssetState()
                 states[asset] = state
-            decision = decide(state, t, open_price, close_price)
+            decision = decide(state, t, open_price, close_price, len(seen_times))
         out.write(json.dumps(decision, separators=(",", ":")) + "\n")
         out.flush()
 
